@@ -411,6 +411,36 @@ const TOOLS = [
     },
     annotations: READ_ONLY,
   },
+  // ---------- Raindrop: ideias e produtos da MIA (só leitura, direto da API do Raindrop) ----------
+  {
+    name: "raindrop_colecoes",
+    title: "Raindrop: ver as coleções",
+    description:
+      "Lista as coleções do Raindrop da Juliana (onde ficam as ideias e produtos da MIA, uma coleção por série): " +
+      "id, título, quantidade de itens e coleção-mãe. Só leitura. Para ver o que tem dentro, use raindrop_itens.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+  },
+  {
+    name: "raindrop_itens",
+    title: "Raindrop: ver os itens de uma coleção",
+    description:
+      "Lista os itens (links salvos) de uma coleção do Raindrop, do mais novo para o mais antigo: título, link, domínio, capa, " +
+      "nota, trecho, tags, coleção e data. 'colecao' aceita o id ou o título (sem diferenciar maiúsculas/acentos), " +
+      "'todas' (todos os itens) ou 'sem coleção'. Só leitura.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        colecao: { type: "string", maxLength: 200, description: "Id ou título da coleção; 'todas' ou 'sem coleção'" },
+        busca: { type: "string", maxLength: 300, description: "Filtra os itens (mesma busca do Raindrop)" },
+        limite: { type: "integer", minimum: 1, maximum: 50, default: 25 },
+        pagina: { type: "integer", minimum: 0, default: 0 },
+      },
+      required: ["colecao"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+  },
   // Compatibilidade com o formato "search/fetch" usado pelo ChatGPT.
   {
     name: "search",
@@ -665,6 +695,55 @@ function pastaSegura(v: unknown): string {
 const TIPOS_TAREFA = ["tarefa", "compromisso", "lembrete"];
 const TIPOS_CONTA = ["lancamento", "conta"];
 const CHECKBOX_RE = /^\s*[-*+] \[[ xX]\] /;
+
+// ---------- Raindrop (só GET; o token nunca é registrado nem devolvido) ----------
+const RAINDROP_API = "https://api.raindrop.io/rest/v1";
+const RAINDROP_DESCONECTADO = "O Raindrop ainda não está conectado: falta o segredo RAINDROP_TOKEN no Supabase (Edge Functions → Secrets).";
+
+async function raindropGet(caminho: string): Promise<any> {
+  const token = Deno.env.get("RAINDROP_TOKEN")?.trim();
+  if (!token) throw new ToolError(RAINDROP_DESCONECTADO);
+  let r: Response;
+  try {
+    r = await fetch(RAINDROP_API + caminho, { method: "GET", headers: { Authorization: `Bearer ${token}`, Accept: "application/json" }, signal: AbortSignal.timeout(15000) });
+  } catch { throw new ToolError("O Raindrop não respondeu. Tente de novo em instantes."); }
+  if (r.status === 401) throw new ToolError(RAINDROP_DESCONECTADO);
+  if (!r.ok) throw new ToolError(`O Raindrop respondeu com erro ${r.status}.`);
+  return await r.json();
+}
+
+// Sem acentos, sem maiúsculas e sem emojis/pontuação, para comparar títulos.
+const normRd = (s: string) => s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+
+async function raindropColecoes() {
+  const [raiz, filhas] = await Promise.all([raindropGet("/collections"), raindropGet("/collections/childrens")]);
+  const todas = [...(raiz?.items ?? []), ...(filhas?.items ?? [])];
+  const titulo = new Map<number, string>(todas.map((c: any) => [Number(c._id), String(c.title ?? "")]));
+  return todas.map((c: any) => {
+    const mae = c.parent?.$id != null ? Number(c.parent.$id) : null;
+    return { id: Number(c._id), titulo: String(c.title ?? ""), itens: Number(c.count ?? 0), colecao_mae: mae == null ? null : { id: mae, titulo: titulo.get(mae) ?? null } };
+  });
+}
+
+async function raindropResolverColecao(v: string): Promise<{ id: number; titulo: string }> {
+  const n = normRd(v);
+  if (!n) throw new ToolError("Informe a coleção (id ou título), 'todas' ou 'sem coleção'.");
+  if (n === "todas" || n === "0") return { id: 0, titulo: "todas" };
+  if (n === "sem colecao" || v.trim() === "-1") return { id: -1, titulo: "sem coleção" };
+  const cols = await raindropColecoes();
+  if (/^\d+$/.test(v.trim())) {
+    const c = cols.find((x) => x.id === Number(v.trim()));
+    if (c) return { id: c.id, titulo: c.titulo };
+  }
+  const exata = cols.filter((c) => normRd(c.titulo) === n);
+  if (exata.length === 1) return { id: exata[0].id, titulo: exata[0].titulo };
+  const parecidas = exata.length ? exata : cols.filter((c) => normRd(c.titulo).includes(n));
+  if (parecidas.length === 1) return { id: parecidas[0].id, titulo: parecidas[0].titulo };
+  const nomes = (parecidas.length ? parecidas : cols).map((c) => `${c.titulo} (${c.id})`).join(", ");
+  throw new ToolError(parecidas.length
+    ? `Mais de uma coleção combina com "${v}": ${nomes}. Use o id.`
+    : `Não achei a coleção "${v}". Coleções: ${nomes || "nenhuma"}.`);
+}
 
 function text(t: string, structured?: unknown) {
   return { content: [{ type: "text", text: t }], ...(structured ? { structuredContent: structured } : {}) };
@@ -965,6 +1044,25 @@ async function callTool(auth: Auth, name: string, args: Record<string, unknown>)
       const saida = { alteracoes, recusadas_pelo_servidor };
       return text(alteracoes.length || recusadas_pelo_servidor.length ? JSON.stringify(saida, null, 2) : "Nenhuma alteração encontrada.", saida);
     }
+    case "raindrop_colecoes": {
+      const colecoes = await raindropColecoes();
+      return text(colecoes.length ? JSON.stringify(colecoes, null, 2) : "Nenhuma coleção no Raindrop.", { colecoes });
+    }
+    case "raindrop_itens": {
+      const col = await raindropResolverColecao(str(args.colecao, 200) ?? "");
+      const lim = Math.min(Math.max(Number(args.limite ?? 25) || 25, 1), 50);
+      const pagina = Math.max(Math.floor(Number(args.pagina ?? 0) || 0), 0);
+      const busca = str(args.busca, 300)?.trim();
+      const qs = new URLSearchParams({ sort: "-created", perpage: String(lim), page: String(pagina) });
+      if (busca) qs.set("search", busca);
+      const r = await raindropGet(`/raindrops/${col.id}?${qs}`);
+      const itens = (r?.items ?? []).map((it: any) => ({
+        id: it._id, titulo: it.title ?? "", link: it.link ?? "", dominio: it.domain ?? "", capa: it.cover || null,
+        nota: it.note || "", trecho: it.excerpt || "", tags: it.tags ?? [], colecao: it.collection?.$id ?? it.collectionId ?? null, criado_em: it.created ?? null,
+      })).sort((a: any, b: any) => String(b.criado_em).localeCompare(String(a.criado_em)));
+      const saida = { colecao: col, total: Number(r?.count ?? itens.length), pagina, itens };
+      return text(itens.length ? JSON.stringify(saida, null, 2) : `Nenhum item em "${col.titulo}"${busca ? ` para "${busca}"` : ""}.`, saida);
+    }
     case "search": {
       const rows = await buscar(auth, str(args.query, 500) ?? "", 10);
       return text(JSON.stringify({ results: rows.map((r) => ({ id: r.id, title: r.titulo, url: itemUrl(r.id) })) }));
@@ -1025,6 +1123,8 @@ async function handleRpc(auth: Auth, msg: RpcReq) {
             "com os links de afiliada da Juliana já trocados), afiloop_item para abrir um item com as imagens, afiloop_propor para " +
             "registrar uma proposta de post para o Claude produzir, e afiloop_propostas para acompanhar. Essas ferramentas leem direto " +
             "do Supabase (não dependem do Obsidian sincronizar). " +
+            "As ideias e produtos da MIA agora ficam no Raindrop, uma coleção por série (segunda devagar, o look de amanhã, mesinha de calçada, " +
+            "cabelo e detalhe, sexta à noite, achados de sábado, o apê dela, 📥 a classificar); use raindrop_colecoes e raindrop_itens. " +
             "Para MUDAR algo que já existe, nunca crie nota nova: 'buscar' → 'ler' → editar_nota (propriedades/trocar/" +
             "acrescentar), atualizar_tarefa (feita, prazo, prioridade), mover_nota ou excluir_nota. Datas em AAAA-MM-DD. " +
             "excluir_nota sempre exige perguntar à usuária e receber um 'sim' claro antes da 2ª chamada. " +
